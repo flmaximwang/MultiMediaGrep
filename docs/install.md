@@ -51,6 +51,15 @@ winget install Gyan.FFmpeg
 > **工具放在 `PATH` 之外怎么办**：用 `MMGREP_FFMPEG_PATH` / `MMGREP_FFPROBE_PATH` 给绝对路径。
 > PDF 工具没有对应的环境变量——它们按 `PATH` 找。
 
+只有要读 **Office 文档（`.docx` / `.pptx`）** 时才需要对应的外部转换器（`media_probe` 对 `.pptx` 只需读取容器元信息）：
+
+```bash
+pandoc -v      # 读 .docx（结构化 AST + 提取图片 + 转 GFM）
+pptx2md --help # 读 .pptx（或通过 uvx --from pptx2md pptx2md 自动运行）
+```
+
+> 可通过 `MMGREP_PANDOC_PATH`、`MMGREP_PPTX2MD_PATH`、`MMGREP_UVX_PATH` 覆盖路径；缺对应工具时会在调用该格式时返回 `TOOL_NOT_FOUND`。
+
 **PDF 书签（读侧目录）另需 `qpdf`**：`pdftotext` / `pdfinfo` 读不了 outline。没装 qpdf 时
 `media_probe` 仍能正常返回，只会在 `outline:` 行说明「PDF bookmarks cannot be read: qpdf is not installed」，
 overview / zoom / locate 不受影响。写 PDF 时 qpdf 只用于**写入后校验**：没装 qpdf 会退回用 `mutool`

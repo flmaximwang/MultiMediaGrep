@@ -16,12 +16,15 @@ server 本身**不调用任何 LLM**。文档 provider 按契约 v2 拆成两个
 | 输入 | 页数 | `pageCount` | `hasTextLayer` | `width` / `height` |
 | --- | --- | --- | --- | --- |
 | PDF（`.pdf`，或魔数 `%PDF`） | 实际页数 | PDF 页数 | 第 1 页文字层采样 | **pt**（第一页页面尺寸；`/Rotate` 90/270 已交换宽高） |
-| Word（`.docx`，内建 `docx2md`） | 节/分页符分段数 | 分段页数 | `true` | `null` |
-| PowerPoint（`.pptx`，内建 `pptx2md`） | 幻灯片数（`sldIdLst` 顺序） | 幻灯片数 | `true` | **pt**（`sldSz` 幻灯片尺寸） |
+| Word（`.docx`，委托 `pandoc`） | 逻辑节/标题分段数 | 分段页数 | `true` | `null` |
+| PowerPoint（`.pptx`，委托 `pptx2md`） | 幻灯片数（`sldId` 顺序） | 幻灯片数 | `true` | **pt**（`sldSz` 幻灯片尺寸） |
 | 图片（`.png .jpg .jpeg .webp .bmp .gif .tif .tiff`） | 1 | 1 | `false` | **px**（原图像素） |
 | 纯文本（`.txt .md .markdown`） | 1 | 1 | `true` | `null` |
 
-- `.docx` / `.pptx` 由纯 JS OOXML 解析器（`src/backend/document/ooxml/`）直接转为结构化 Markdown（标题、格式、超链接、嵌套列表、表格/合并单元格、文本框、SmartArt/图表文字、演讲者备注、脚注/尾注），并将嵌入图片提取到导出目录 `media/`，不渲染整页缩略图；`zoom` 对 OOXML 报 `UNSUPPORTED_MEDIA_TYPE`（如需页面视觉可用 LibreOffice 转 PDF）。
+- `.docx` / `.pptx` 由外部成熟工具承担内容解析，`src/backend/document/ooxml/` 仅保留轻量结构适配（逻辑分页、`blocks` 抽取、`assets` 收集）：
+  - `.docx`：调用 `pandoc -f docx -t json --extract-media=...` + `-f json -t gfm`，按顶层标题/字数切分逻辑页，提取 `heading` / `table` / `list` / `equation` / `footnote` 到 `blocks`。可通过 `MMGREP_PANDOC_PATH` 指定可执行路径。
+  - `.pptx`：调用 `pptx2md -o slides.json -i media --min-block-size 0`（找不到时自动回退 `uvx --from pptx2md pptx2md`），按幻灯片 1:1 分页并保留标题、列表、表格、演讲者备注与图片；可用 `MMGREP_PPTX2MD_PATH` / `MMGREP_UVX_PATH` 覆盖。
+  - 两者均不渲染整页缩略图；`zoom` 对 OOXML 报 `UNSUPPORTED_MEDIA_TYPE`（如需页面视觉可用 LibreOffice 转 PDF）。
 - 旧版二进制或其余 Office 格式（`.doc .ppt .xlsx .xls .odt .ods .odp`）以及 `.rtf .epub`：
   `UNSUPPORTED_MEDIA_TYPE`，hint 提示 **先用 LibreOffice 转 PDF**（`soffice --headless --convert-to pdf <file>`）或转为 `.docx` / `.pptx`。
 - 纯文本没有页面图：`overview` 返回 0 张图 + 警告，整份文字放在第 1 页的 segment 里；

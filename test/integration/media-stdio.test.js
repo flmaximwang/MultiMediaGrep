@@ -2,17 +2,22 @@
 // 后端全部真实（video/audio/document），外部服务全部关闭（ASR/doc provider = none），
 // 只依赖仓库内的生成素材与本地 ffmpeg / poppler。素材不在时整组跳过。
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
+import { isExternalToolAvailable } from '../../src/backend/document/ooxml/runners.js';
 import { assertFfmpegAvailable } from '../../src/media/ffmpeg.js';
-import { buildTestZip } from '../helpers/zip.js';
+
+const execFileAsync = promisify(execFile);
+const HAS_OFFICE_TOOLS = (await isExternalToolAvailable('pandoc')) && (await isExternalToolAvailable('pptx2md'));
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const ENTRY = path.join(ROOT, 'src/index.js');
@@ -223,20 +228,23 @@ test('document：probe / overview pages / zoom / locate / 扫描件降级', { sk
   });
 });
 
-test('office OOXML (.docx / .pptx)：走真 server 完成 probe / overview / locate 与 media 导出', async () => {
+test('office OOXML (.docx / .pptx)：走真 server 完成 probe / overview / locate 与 media 导出', {
+  skip: !HAS_OFFICE_TOOLS,
+}, async () => {
   await withServer(async ({ client, dir }) => {
     const png1x1 = Buffer.from(
       '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
         + '0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
       'hex',
     );
+    const figSrc = path.join(dir, 'fig.png');
+    await writeFile(figSrc, png1x1);
+    const specMd = path.join(dir, 'spec.md');
+    await writeFile(specMd, `# Spec Overview\n\nDOCX body payload.\n\n![Diagram](${figSrc})\n`, 'utf8');
     const docxPath = path.join(dir, 'spec.docx');
-    await writeFile(docxPath, buildTestZip({
-      'word/styles.xml': '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles>',
-      'word/_rels/document.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig.png"/></Relationships>',
-      'word/media/fig.png': png1x1,
-      'word/document.xml': '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Spec Overview</w:t></w:r></w:p><w:p><w:r><w:t>DOCX body payload.</w:t></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig" descr="Diagram"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>',
-    }));
+    await execFileAsync(process.env.MMGREP_PANDOC_PATH?.trim() || 'pandoc', [
+      '-f', 'markdown', '-t', 'docx', '-o', docxPath, specMd,
+    ]);
 
     const docxProbe = await call(client, 'media_probe', { path: docxPath });
     assert.notEqual(docxProbe.isError, true);
@@ -248,19 +256,26 @@ test('office OOXML (.docx / .pptx)：走真 server 完成 probe / overview / loc
     const docxOv = await call(client, 'media_overview', { path: docxPath, images: 0 });
     assert.notEqual(docxOv.isError, true);
     assert.equal(docxOv.structuredContent.images.length, 0);
-    assert.ok(docxOv.structuredContent.fullText.assets.some((a) => a.relPath === 'media/fig.png'));
+    const assets = docxOv.structuredContent.fullText.assets;
+    assert.ok(assets.length >= 1 && /^media\/.+\.png$/.test(assets[0].relPath));
     const exportDir = path.dirname(docxOv.structuredContent.fullText.contentMd);
     const docJson = JSON.parse(await readFile(path.join(exportDir, 'document.json'), 'utf8'));
     assert.equal(docJson.media_type, 'docx');
-    const figBytes = await readFile(path.join(exportDir, 'media/fig.png'));
+    const figBytes = await readFile(path.join(exportDir, assets[0].relPath));
     assert.equal(figBytes.length, png1x1.length);
 
     const pptxPath = path.join(dir, 'talk.pptx');
-    await writeFile(pptxPath, buildTestZip({
-      'ppt/presentation.xml': '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldSz cx="12192000" cy="6858000"/><p:sldIdLst><p:sldId id="256" r:id="r1"/></p:sldIdLst></p:presentation>',
-      'ppt/_rels/presentation.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>',
-      'ppt/slides/slide1.xml': '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Keynote Slide</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>PPTX roadmap item.</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>',
-    }));
+    const pyScript = `
+import sys
+from pptx import Presentation
+prs = Presentation()
+s1 = prs.slides.add_slide(prs.slide_layouts[1])
+s1.shapes.title.text = "Keynote Slide"
+s1.placeholders[1].text_frame.text = "PPTX roadmap item."
+prs.save(sys.argv[1])
+`;
+    const uvx = process.env.MMGREP_UVX_PATH?.trim() || 'uvx';
+    await execFileAsync(uvx, ['--from', 'pptx2md', 'python', '-c', pyScript, pptxPath]);
 
     const pptxLoc = await call(client, 'media_locate', { path: pptxPath, query: 'roadmap item' });
     assert.notEqual(pptxLoc.isError, true);

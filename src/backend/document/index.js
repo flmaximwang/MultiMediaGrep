@@ -38,8 +38,8 @@ import {
 } from '../../providers/doc/builtin.js';
 import { annotationOutlineFromInventory, createPdfAnnotationReader } from '../../media/annotation/pdf-annotations.js';
 import { createPdfSupport, normalizePageText } from './pdf.js';
-import { parseDocx } from './ooxml/docx.js';
-import { parsePptx } from './ooxml/pptx.js';
+import { parseDocx } from './ooxml/docx-pandoc.js';
+import { inspectPptxQuick, parsePptx } from './ooxml/pptx-md.js';
 import { assessTextLayerQuality } from './text-quality.js';
 import {
   DEFAULT_LOCATE_FRAME_MAX_EDGE,
@@ -299,9 +299,14 @@ async function inspectDocument(filePath, ctx, pdfSupport, cache) {
       reasons: [],
       warning: null,
     };
-  } else if (classified.kind === 'docx' || classified.kind === 'pptx') {
-    const rawBuffer = await readFile(filePath);
-    const parsed = classified.kind === 'docx' ? parseDocx(rawBuffer) : parsePptx(rawBuffer);
+  } else if (classified.kind === 'docx') {
+    const workDir = await makeWorkDir(ctx, filePath, 'docx');
+    let parsed;
+    try {
+      parsed = await parseDocx(filePath, { workDir, signal: ctx.signal });
+    } finally {
+      await cleanupQuietly(workDir);
+    }
     pageCount = parsed.pageCount;
     width = parsed.width;
     height = parsed.height;
@@ -321,6 +326,7 @@ async function inspectDocument(filePath, ctx, pdfSupport, cache) {
       ...classified,
       path: filePath,
       stats,
+      cacheKey,
       pageCount,
       width,
       height,
@@ -328,6 +334,42 @@ async function inspectDocument(filePath, ctx, pdfSupport, cache) {
       hasTextLayer,
       textLayer,
       ooxmlParsed: parsed,
+    };
+    if (cache.size >= INSPECT_CACHE_MAX) {
+      cache.delete(cache.keys().next().value);
+    }
+    cache.set(cacheKey, info);
+    return info;
+  } else if (classified.kind === 'pptx') {
+    const rawBuffer = await readFile(filePath);
+    const quick = inspectPptxQuick(rawBuffer);
+    pageCount = quick.pageCount;
+    width = quick.width;
+    height = quick.height;
+    unit = quick.unit;
+    hasTextLayer = true;
+    textLayer = {
+      checked: true,
+      reason: null,
+      sampledPages: [],
+      checkedPages: [],
+      textPage: null,
+      reliable: null,
+      reasons: [],
+      warning: null,
+    };
+    const info = {
+      ...classified,
+      path: filePath,
+      stats,
+      cacheKey,
+      pageCount,
+      width,
+      height,
+      unit,
+      hasTextLayer,
+      textLayer,
+      ooxmlParsed: null,
     };
     if (cache.size >= INSPECT_CACHE_MAX) {
       cache.delete(cache.keys().next().value);
@@ -812,6 +854,24 @@ function typesetPageLocally(page, text) {
   };
 }
 
+async function ensureOoxmlParsed(info, ctx, inspectCache) {
+  if (info.ooxmlParsed) return info.ooxmlParsed;
+  const workDir = await makeWorkDir(ctx, info.path, info.kind);
+  let parsed;
+  try {
+    parsed = info.kind === 'docx'
+      ? await parseDocx(info.path, { workDir, signal: ctx.signal })
+      : await parsePptx(info.path, { workDir, signal: ctx.signal });
+  } finally {
+    await cleanupQuietly(workDir);
+  }
+  info.ooxmlParsed = parsed;
+  if (info.cacheKey && inspectCache?.has(info.cacheKey)) {
+    inspectCache.get(info.cacheKey).ooxmlParsed = parsed;
+  }
+  return parsed;
+}
+
 /**
  * 收集页文字（契约 v2 的逐页路由）。
  *
@@ -999,9 +1059,9 @@ async function collectPageTexts({ info, pages, ctx, pdfSupport, warnings, ocrMod
     };
   }
 
-  // Office OOXML (.docx / .pptx)：直接从内部 XML 解析出结构化 Markdown（docx2md / pptx2md），不走 OCR。
+  // Office OOXML (.docx / .pptx)：委托 pandoc / pptx2md 解析内容，mmgrep 保留分页与 blocks 结构，不走 OCR。
   if (info.kind === 'docx' || info.kind === 'pptx') {
-    const parsed = info.ooxmlParsed;
+    const parsed = await ensureOoxmlParsed(info, ctx, ctx.inspectCache);
     if (Array.isArray(parsed?.warnings)) warnings.push(...parsed.warnings);
     const byPage = new Map((parsed?.pages ?? []).map((p) => [p.page, p]));
     for (const page of pages) {
@@ -1016,7 +1076,7 @@ async function collectPageTexts({ info, pages, ctx, pdfSupport, warnings, ocrMod
       }
     }
     const anyText = hasAnyText(texts);
-    const parserId = info.kind === 'docx' ? 'docx2md' : 'pptx2md';
+    const parserId = info.kind === 'docx' ? 'pandoc' : 'pptx2md';
     const noTextReason = anyText
       ? null
       : (info.kind === 'docx' ? 'the .docx document has no text.' : 'the .pptx presentation has no text.');
@@ -1754,6 +1814,7 @@ export function createDocumentBackend(ctx = {}) {
         ? callCtx.typesetProvider
         : (config.typeset?.provider === 'builtin' ? builtinTypesetProvider : null),
       pdfSupport,
+      inspectCache,
     };
   };
 
@@ -1929,10 +1990,10 @@ export function createDocumentBackend(ctx = {}) {
       : [];
 
     let assets = [];
-    if ((info.kind === 'docx' || info.kind === 'pptx') && Array.isArray(info.ooxmlParsed?.media) && info.ooxmlParsed.media.length > 0) {
+    if ((info.kind === 'docx' || info.kind === 'pptx') && Array.isArray(info.ooxmlParsed?.assets) && info.ooxmlParsed.assets.length > 0) {
       const pageSet = new Set(pages);
       const joinedText = segments.map((s) => s.text).join('\n');
-      assets = info.ooxmlParsed.media.filter((m) => pageSet.has(m.page) || joinedText.includes(m.relPath));
+      assets = info.ooxmlParsed.assets.filter((m) => pageSet.has(m.page) || joinedText.includes(m.relPath));
     }
 
     return {
