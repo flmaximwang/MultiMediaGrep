@@ -1,4 +1,4 @@
-// src/backend/document/index.js —— 文档后端（PDF / 图片 / 纯文本）
+// src/backend/document/index.js —— 文档后端（PDF / Word .docx / PowerPoint .pptx / 图片 / 纯文本）
 //
 // 职责（docs/mcp-contract.md §4.3、§5、§6、§7）：
 //   probe    文件元信息、页数、是否有文字层、OCR 能力
@@ -38,6 +38,8 @@ import {
 } from '../../providers/doc/builtin.js';
 import { annotationOutlineFromInventory, createPdfAnnotationReader } from '../../media/annotation/pdf-annotations.js';
 import { createPdfSupport, normalizePageText } from './pdf.js';
+import { parseDocx } from './ooxml/docx.js';
+import { parsePptx } from './ooxml/pptx.js';
 import { assessTextLayerQuality } from './text-quality.js';
 import {
   DEFAULT_LOCATE_FRAME_MAX_EDGE,
@@ -72,10 +74,12 @@ const MAX_RENDER_PIXELS = 40_000_000;
 const FALLBACK_PAGE = Object.freeze({ width: 595, height: 842 });
 
 const PDF_EXT = new Set(['.pdf']);
+const DOCX_EXT = new Set(['.docx']);
+const PPTX_EXT = new Set(['.pptx']);
 const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff']);
 const TEXT_EXT = new Set(['.txt', '.md', '.markdown']);
-/** Office 明确暂不支持（任务范围外，给 LibreOffice 转换提示）。 */
-const OFFICE_EXT = new Set(['.docx', '.doc', '.pptx', '.ppt', '.xlsx', '.xls']);
+/** 暂不支持直接解析的旧版/表格 Office 格式（给 LibreOffice 转换提示）。 */
+const OFFICE_EXT = new Set(['.doc', '.ppt', '.xlsx', '.xls']);
 /** 其它常见但暂不支持的文档格式，同样提示先转 PDF。 */
 const OTHER_DOC_EXT = new Set(['.odt', '.ods', '.odp', '.rtf', '.epub']);
 
@@ -88,8 +92,8 @@ const IMAGE_CONTAINER_BY_MAGIC = Object.freeze({
 });
 
 const DOCUMENT_FORMATS_HINT =
-  'Supported document inputs: PDF (.pdf), images (.png .jpg .jpeg .webp .bmp .gif .tif .tiff) '
-  + 'and plain text (.txt .md .markdown).';
+  'Supported document inputs: PDF (.pdf), Word (.docx), PowerPoint (.pptx), '
+  + 'images (.png .jpg .jpeg .webp .bmp .gif .tif .tiff) and plain text (.txt .md .markdown).';
 
 const OCR_HINT =
   'Configure an OCR provider with MMGREP_OCR_PROVIDER=mineru and MMGREP_MINERU_API_KEY, '
@@ -124,16 +128,16 @@ function officeError(ext, filePath) {
     : `Document format "${ext}" is not supported yet`;
   return new ToolError(
     'UNSUPPORTED_MEDIA_TYPE',
-    `${label}. MultiMediaGrep's document backend currently reads PDF, page images and plain text.`,
-    'Office support is deferred. Convert the file to PDF first — for example '
-      + `\`soffice --headless --convert-to pdf ${JSON.stringify(filePath ?? `<file>${ext}`)}\` (LibreOffice) — then pass the PDF path.`,
+    `${label}. MultiMediaGrep's document backend reads PDF, .docx, .pptx, page images and plain text.`,
+    'Convert the file to PDF (or .docx / .pptx) first — for example '
+      + `\`soffice --headless --convert-to pdf ${JSON.stringify(filePath ?? `<file>${ext}`)}\` (LibreOffice) — then pass the converted path.`,
   );
 }
 
 /**
  * 判定文档子类型。魔数优先于扩展名（一个 .docx 里装的可能是 PDF）。
  *
- * @returns {Promise<{kind:'pdf'|'image'|'text', ext:string, magic:string|null, container:string}>}
+ * @returns {Promise<{kind:'pdf'|'docx'|'pptx'|'image'|'text', ext:string, magic:string|null, container:string}>}
  */
 async function classifyDocument(filePath) {
   const ext = extOf(filePath);
@@ -148,6 +152,8 @@ async function classifyDocument(filePath) {
   if (IMAGE_CONTAINER_BY_MAGIC[magic]) {
     return { kind: 'image', ext, magic, container: IMAGE_CONTAINER_BY_MAGIC[magic] };
   }
+  if (DOCX_EXT.has(ext)) return { kind: 'docx', ext, magic, container: 'docx' };
+  if (PPTX_EXT.has(ext)) return { kind: 'pptx', ext, magic, container: 'pptx' };
   if (OFFICE_EXT.has(ext) || OTHER_DOC_EXT.has(ext)) throw officeError(ext, filePath);
   if (PDF_EXT.has(ext)) return { kind: 'pdf', ext, magic, container: 'pdf' };
   if (IMAGE_EXT.has(ext)) return { kind: 'image', ext, magic, container: imageContainerFromExt(ext, magic) };
@@ -293,6 +299,41 @@ async function inspectDocument(filePath, ctx, pdfSupport, cache) {
       reasons: [],
       warning: null,
     };
+  } else if (classified.kind === 'docx' || classified.kind === 'pptx') {
+    const rawBuffer = await readFile(filePath);
+    const parsed = classified.kind === 'docx' ? parseDocx(rawBuffer) : parsePptx(rawBuffer);
+    pageCount = parsed.pageCount;
+    width = parsed.width;
+    height = parsed.height;
+    unit = parsed.unit;
+    hasTextLayer = true;
+    textLayer = {
+      checked: true,
+      reason: null,
+      sampledPages: [],
+      checkedPages: [],
+      textPage: null,
+      reliable: null,
+      reasons: [],
+      warning: null,
+    };
+    const info = {
+      ...classified,
+      path: filePath,
+      stats,
+      pageCount,
+      width,
+      height,
+      unit,
+      hasTextLayer,
+      textLayer,
+      ooxmlParsed: parsed,
+    };
+    if (cache.size >= INSPECT_CACHE_MAX) {
+      cache.delete(cache.keys().next().value);
+    }
+    cache.set(cacheKey, info);
+    return info;
   } else {
     // 纯文本：一页，没有像素尺寸，但「文字层」恒为真（任务口径）。
     hasTextLayer = true;
@@ -469,7 +510,10 @@ function pageSourceOrigin(entry, kind) {
   const text = String(entry?.text ?? '').trim();
   if (!text) return { source: 'none', origin: 'none' };
   if (entry?.textOrigin === 'textlayer') {
-    return { source: 'text', origin: kind === 'text' ? 'file' : 'textlayer' };
+    return {
+      source: 'text',
+      origin: (kind === 'text' || kind === 'docx' || kind === 'pptx') ? 'file' : 'textlayer',
+    };
   }
   return { source: 'ocr', origin: 'ocr' };
 }
@@ -810,11 +854,14 @@ async function collectPageTexts({ info, pages, ctx, pdfSupport, warnings, ocrMod
   const forceOcr = ocrMode === 'force';
   if (forceOcr) {
     // 9z5.31：force 是 agent 的明确指令，不能静默退化成 auto（那会继续用坏文字层）。
-    if (info.kind === 'text') {
+    if (info.kind === 'text' || info.kind === 'docx' || info.kind === 'pptx') {
+      const label = info.kind === 'text'
+        ? 'plain-text documents (.txt / .md)'
+        : 'Office OOXML documents (.docx / .pptx)';
       throw new ToolError(
         'INVALID_ARGUMENT',
-        'ocr: "force" is not applicable to plain-text documents (.txt / .md): there is no page image to re-recognize. '
-          + 'The file itself is the text layer; read it with media_overview({ path }).',
+        `ocr: "force" is not applicable to ${label}: there is no page image to re-recognize. `
+          + 'Text and structure are read directly from the file; use media_overview({ path }).',
       );
     }
     if (!ocrState.available) {
@@ -943,6 +990,53 @@ async function collectPageTexts({ info, pages, ctx, pdfSupport, warnings, ocrMod
       ocrState,
       typesetState,
       providerId: null,
+      providerModel: null,
+      providerUsed: false,
+      nativeUsed: true,
+      noTextReason,
+      textPageCount: pages.length,
+      ocrPageCount: 0,
+    };
+  }
+
+  // Office OOXML (.docx / .pptx)：直接从内部 XML 解析出结构化 Markdown（docx2md / pptx2md），不走 OCR。
+  if (info.kind === 'docx' || info.kind === 'pptx') {
+    const parsed = info.ooxmlParsed;
+    if (Array.isArray(parsed?.warnings)) warnings.push(...parsed.warnings);
+    const byPage = new Map((parsed?.pages ?? []).map((p) => [p.page, p]));
+    for (const page of pages) {
+      const entry = byPage.get(page);
+      if (entry) {
+        setPage({
+          page,
+          textOrigin: 'textlayer',
+          blocks: entry.blocks ?? [],
+          text: entry.text ?? '',
+        });
+      }
+    }
+    const anyText = hasAnyText(texts);
+    const parserId = info.kind === 'docx' ? 'docx2md' : 'pptx2md';
+    const noTextReason = anyText
+      ? null
+      : (info.kind === 'docx' ? 'the .docx document has no text.' : 'the .pptx presentation has no text.');
+    return {
+      pages: pageMap,
+      texts,
+      transcript: transcriptFor({
+        pageMap,
+        kind: info.kind,
+        providerId: anyText ? parserId : null,
+        typesetProviderId: anyText ? parserId : null,
+        reason: noTextReason,
+      }),
+      warnings,
+      providerError: null,
+      providerErrors,
+      providerState: combinedDocState(ocrState, typesetState),
+      ocrState,
+      typesetState,
+      providerId: anyText ? parserId : null,
       providerModel: null,
       providerUsed: false,
       nativeUsed: true,
@@ -1427,7 +1521,7 @@ function gridDpi({ cellWidth, cellHeight, pageWidth, pageHeight }) {
  * 均匀抽样（而不是只取前几页），让有限格数覆盖整段范围。
  */
 async function renderOverviewImages({ info, pages, cells, images, maxEdge, ctx, pdfSupport, warnings }) {
-  if (info.kind === 'text' || pages.length === 0) return [];
+  if (info.kind === 'text' || info.kind === 'docx' || info.kind === 'pptx' || pages.length === 0) return [];
 
   const capacity = cells * images;
   const previewPages = info.kind === 'image' ? pages.slice(0, 1) : pickEvenly(pages, capacity);
@@ -1583,7 +1677,7 @@ async function renderSinglePage({ info, page, crop, maxEdge, ctx }) {
  *   none   没有任何可读文字的来源。
  */
 function probeTranscriptSource(info, ocrAvailable) {
-  if (info.kind === 'text') return 'text';
+  if (info.kind === 'text' || info.kind === 'docx' || info.kind === 'pptx') return 'text';
   if (info.hasTextLayer === true) return ocrAvailable ? 'mixed' : 'text';
   return ocrAvailable ? 'ocr' : 'none';
 }
@@ -1591,7 +1685,7 @@ function probeTranscriptSource(info, ocrAvailable) {
 /** probe 的 transcriptOrigin：source=mixed 时给主要渠道（textlayer 优先，逐页以 segments 为准）。 */
 function probeTranscriptOrigin(info, source) {
   if (source === 'none') return 'none';
-  if (info.kind === 'text') return 'file';
+  if (info.kind === 'text' || info.kind === 'docx' || info.kind === 'pptx') return 'file';
   if (info.kind === 'image') return 'ocr';
   return info.hasTextLayer === true ? 'textlayer' : 'ocr';
 }
@@ -1605,6 +1699,20 @@ function recommendedFor(info) {
       cellsPerImage: 0,
       estimatedImageTokens: 0,
       note: 'Plain-text document: one text segment holds the whole file. There are no page images.',
+    };
+  }
+  if (info.kind === 'docx' || info.kind === 'pptx') {
+    const long = info.pageCount > 30;
+    const label = info.kind === 'docx' ? 'Word (.docx)' : 'PowerPoint (.pptx)';
+    return {
+      mode: long ? 'sequence' : 'single',
+      segmentSec: 300,
+      overviewImages: 0,
+      cellsPerImage: 0,
+      estimatedImageTokens: 0,
+      note: long
+        ? `${label} document parsed directly to Markdown without page rendering. Pass "pages" to narrow the range; embedded images (if any) are exported alongside content.md.`
+        : `${label} document parsed directly to Markdown without page rendering. Use media_overview({ path, images: 0 }) to read the structured text and headings; embedded images (if any) are exported alongside content.md.`,
     };
   }
   const long = info.pageCount > 30;
@@ -1666,7 +1774,12 @@ export function createDocumentBackend(ctx = {}) {
         total: 0,
         reason: info.kind === 'pdf'
           ? 'PDF bookmarks cannot be read: this PDF support does not implement readOutline.'
-          : `this media type has no bookmarks (only PDF documents define an outline; this is ${info.kind === 'text' ? 'a plain-text file' : 'an image'}).`,
+          : `this media type has no bookmarks (only PDF documents define an outline; this is ${
+            info.kind === 'text' ? 'a plain-text file'
+              : info.kind === 'docx' ? 'a Word (.docx) document'
+                : info.kind === 'pptx' ? 'a PowerPoint (.pptx) presentation'
+                  : 'an image'
+          }).`,
       };
     // 9z5.38.2：PDF 自带的批注对象（Text / Square / Highlight / Ink / Stamp / FreeText …）。
     // 它们是 media_annotate 首次写入时的导入来源；Link / 表单 Widget / Popup 不算批注，
@@ -1785,11 +1898,18 @@ export function createDocumentBackend(ctx = {}) {
 
     if (info.kind === 'text') {
       warnings.push('plain-text documents have no page images; the page text is returned as the segment text.');
+    } else if (info.kind === 'docx' || info.kind === 'pptx') {
+      if (images > 0) {
+        warnings.push(
+          `${info.ext} documents are parsed directly to structured Markdown without rendering page thumbnails; `
+            + 'embedded images (if any) are exported alongside content.md.',
+        );
+      }
     }
     if (!hasAnyText(collected.texts)) {
       warnings.push(
         `no page text is available: ${collected.noTextReason ?? 'no page text was found.'}`
-          + (info.kind === 'text' ? '' : ' Page images are still returned; use media_zoom to read them.'),
+          + (info.kind === 'text' || info.kind === 'docx' || info.kind === 'pptx' ? '' : ' Page images are still returned; use media_zoom to read them.'),
       );
     }
 
@@ -1808,12 +1928,20 @@ export function createDocumentBackend(ctx = {}) {
       })
       : [];
 
+    let assets = [];
+    if ((info.kind === 'docx' || info.kind === 'pptx') && Array.isArray(info.ooxmlParsed?.media) && info.ooxmlParsed.media.length > 0) {
+      const pageSet = new Set(pages);
+      const joinedText = segments.map((s) => s.text).join('\n');
+      assets = info.ooxmlParsed.media.filter((m) => pageSet.has(m.page) || joinedText.includes(m.relPath));
+    }
+
     return {
       mediaType: 'document',
       path: input.path,
       pageCount: info.pageCount,
       segments,
       images: rendered,
+      ...(assets.length > 0 ? { assets } : {}),
       transcript: collected.transcript,
       warnings,
     };
@@ -1828,6 +1956,13 @@ export function createDocumentBackend(ctx = {}) {
         'UNSUPPORTED_MEDIA_TYPE',
         'plain-text documents (.txt / .md) have no page image to zoom; read the text with media_overview or media_locate.',
         'Convert the text to PDF first if you need a rendered page image.',
+      );
+    }
+    if (info.kind === 'docx' || info.kind === 'pptx') {
+      throw new ToolError(
+        'UNSUPPORTED_MEDIA_TYPE',
+        `${info.ext} documents are parsed directly to Markdown and have no rendered page image to zoom; read the text with media_overview or media_locate.`,
+        `Convert the file to PDF first with LibreOffice (\`soffice --headless --convert-to pdf ${JSON.stringify(info.path)}\`) if you need rendered page images.`,
       );
     }
 
@@ -1977,6 +2112,8 @@ export function createDocumentBackend(ctx = {}) {
       const bestPage = matches[0].page;
       if (info.kind === 'text') {
         warnings.push('includeFrame is not available for plain-text documents: there is no page image.');
+      } else if (info.kind === 'docx' || info.kind === 'pptx') {
+        warnings.push(`includeFrame is not available for ${info.ext} documents: pages are parsed directly without rendering.`);
       } else {
         try {
           const rendered = await renderSinglePage({

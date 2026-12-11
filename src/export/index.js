@@ -210,6 +210,7 @@ export async function writeExport({
   title,
   generatedAtMs = Date.now(),
   writeCangjieDocument = true,
+  assets = [],
 }) {
   await mkdir(outDir, { recursive: true });
   const normSegments = normalizeSegments(segments);
@@ -234,6 +235,25 @@ export async function writeExport({
     : null;
   const documentJson = document ? `${JSON.stringify(document, null, 2)}\n` : null;
 
+  const writtenAssets = [];
+  const rootResolved = path.resolve(outDir);
+  for (const asset of Array.isArray(assets) ? assets : []) {
+    if (!asset?.relPath || !Buffer.isBuffer(asset.buffer)) continue;
+    const cleanRel = String(asset.relPath).replace(/^[\\/]+/, '');
+    const target = path.resolve(rootResolved, cleanRel);
+    if (target !== rootResolved && !target.startsWith(`${rootResolved}${path.sep}`)) continue;
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, asset.buffer);
+    writtenAssets.push({
+      id: asset.id ?? null,
+      relPath: cleanRel.split(path.sep).join('/'),
+      path: target,
+      mimeType: asset.mimeType ?? null,
+      bytes: asset.buffer.length,
+      page: asset.page ?? null,
+    });
+  }
+
   const manifest = buildManifest({
     tool,
     generatedAtMs,
@@ -250,6 +270,7 @@ export async function writeExport({
       document: document
         ? { source_id: document.source_id, version_id: document.version_id, element_count: document.elements.length }
         : null,
+      ...(writtenAssets.length > 0 ? { assets: writtenAssets.map(({ path: _p, ...rest }) => rest) } : {}),
       counts: normSegments.reduce((acc, s) => {
         const key = s.page !== null && s.page !== undefined ? 'page' : 'segment';
         acc[key] = (acc[key] ?? 0) + 1;
@@ -279,6 +300,7 @@ export async function writeExport({
     segmentsPath: written.segments,
     manifestPath: written.manifest,
     documentPath: written.document ?? null,
+    assets: writtenAssets,
     manifest,
     document,
     segments: normSegments,
@@ -306,6 +328,7 @@ export async function exportAnalysis({
   tool = 'media_overview',
   generatedAtMs = Date.now(),
   writeCangjieDocument = true,
+  assets = [],
 }) {
   if (!source?.path) throw new Error('exportAnalysis 需要 source.path');
   return writeExport({
@@ -325,6 +348,7 @@ export async function exportAnalysis({
     title,
     generatedAtMs,
     writeCangjieDocument,
+    assets,
   });
 }
 

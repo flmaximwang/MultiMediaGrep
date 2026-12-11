@@ -724,17 +724,17 @@ test('locate：纯文本可搜，includeFrame 降级为 warning', async () => {
  * 不支持的类型
  * ------------------------------------------------------------------ */
 
-test('Office 文档 → UNSUPPORTED_MEDIA_TYPE，hint 指向 LibreOffice 转 PDF', async () => {
+test('其他 Office 文档（如 .xlsx）→ UNSUPPORTED_MEDIA_TYPE，hint 指向 LibreOffice 转 PDF', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'mmgrep-doc-office-'));
   try {
-    const docx = path.join(dir, 'report.docx');
-    await writeFile(docx, 'PK\u0003\u0004fake docx payload');
+    const xlsx = path.join(dir, 'report.xlsx');
+    await writeFile(xlsx, 'PK\u0003\u0004fake xlsx payload');
     const backend = createDocumentBackend({ config: {} });
     await assert.rejects(
-      () => backend.probe({ path: docx }),
+      () => backend.probe({ path: xlsx }),
       (error) => error.code === 'UNSUPPORTED_MEDIA_TYPE'
-        && /Office document format "\.docx" is not supported yet/.test(error.message)
-        && /Office support is deferred/.test(error.hint)
+        && /Office document format "\.xlsx" is not supported yet/.test(error.message)
+        && /Convert the file to PDF/.test(error.hint)
         && /LibreOffice/.test(error.hint)
         && /convert-to pdf/.test(error.hint),
     );

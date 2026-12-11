@@ -2554,6 +2554,8 @@ async function handleOverview(args, call) {
     : { ...zeroBudget(call.config), warning: null };
   const transcript = resolveTranscriptInfo(result, segments);
 
+  const assets = Array.isArray(result.assets) ? result.assets : [];
+
   // 全文落盘（契约 §9）：返回路径，不内联全文。
   const exported = await persistOverview({
     call,
@@ -2569,6 +2571,7 @@ async function handleOverview(args, call) {
     outline,
     durationSec,
     pageCount,
+    assets,
   });
   // 落盘成功与否都要在 text content 里说明（.22）：只放 structuredContent 的话，
   // 依赖文本通道的宿主永远看不到路径。
@@ -2643,6 +2646,7 @@ async function handleOverview(args, call) {
         contentMd: exported.contentPath,
         segmentsJsonl: exported.segmentsPath,
         manifestJson: exported.manifestPath,
+        ...(exported.assets?.length ? { assets: exported.assets.map((a) => ({ id: a.id, relPath: a.relPath, path: a.path, mimeType: a.mimeType, bytes: a.bytes, page: a.page })) } : {}),
       }
       : null,
     fullTextReason: exported.ok ? null : exported.reason,
@@ -2708,7 +2712,7 @@ export function cangjieMediaType(mediaType, filePath) {
 
 /** 全文落盘：契约 §9 的 content.md / segments.jsonl / manifest.json */
 async function persistOverview({
-  call, base, mediaType, segments, transcript, window, pages, descriptors, budget, warnings, outline, durationSec, pageCount,
+  call, base, mediaType, segments, transcript, window, pages, descriptors, budget, warnings, outline, durationSec, pageCount, assets = [],
 }) {
   const { cache, logger } = call;
   let sha256 = null;
@@ -2778,6 +2782,7 @@ async function persistOverview({
       provider: transcript.provider,
       warnings,
       tool: 'media_overview',
+      assets,
     });
   } catch (error) {
     // 落盘失败不能让整个 overview 调用失败：inline 预览仍然有用，
@@ -2794,6 +2799,9 @@ async function persistOverview({
       logger?.debug?.(`could not register the export entry in the cache: ${error?.message ?? error}`);
     }
   }
+  const mediaSuffix = exported.assets?.length
+    ? `; ${exported.assets.length} embedded media file(s) in media/`
+    : '';
   const noteSuffix = fallbackDir
     ? '; the cache directory was unavailable, so this copy went to the OS temp directory and may be cleaned up'
     : '';
@@ -2801,7 +2809,7 @@ async function persistOverview({
     ok: true,
     ...exported,
     fallbackDir,
-    note: `full text: ${exported.contentPath} (segments.jsonl, manifest.json in the same directory${noteSuffix})`,
+    note: `full text: ${exported.contentPath} (segments.jsonl, manifest.json in the same directory${mediaSuffix}${noteSuffix})`,
   };
 }
 

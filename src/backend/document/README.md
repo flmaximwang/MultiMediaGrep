@@ -16,12 +16,14 @@ server 本身**不调用任何 LLM**。文档 provider 按契约 v2 拆成两个
 | 输入 | 页数 | `pageCount` | `hasTextLayer` | `width` / `height` |
 | --- | --- | --- | --- | --- |
 | PDF（`.pdf`，或魔数 `%PDF`） | 实际页数 | PDF 页数 | 第 1 页文字层采样 | **pt**（第一页页面尺寸；`/Rotate` 90/270 已交换宽高） |
+| Word（`.docx`，内建 `docx2md`） | 节/分页符分段数 | 分段页数 | `true` | `null` |
+| PowerPoint（`.pptx`，内建 `pptx2md`） | 幻灯片数（`sldIdLst` 顺序） | 幻灯片数 | `true` | **pt**（`sldSz` 幻灯片尺寸） |
 | 图片（`.png .jpg .jpeg .webp .bmp .gif .tif .tiff`） | 1 | 1 | `false` | **px**（原图像素） |
 | 纯文本（`.txt .md .markdown`） | 1 | 1 | `true` | `null` |
 
-- Office（`.docx .doc .pptx .ppt .xlsx .xls`）以及 `.odt .ods .odp .rtf .epub`：
-  `UNSUPPORTED_MEDIA_TYPE`，hint 提示 **Office 支持暂缓，先用 LibreOffice 转 PDF**
-  （`soffice --headless --convert-to pdf <file>`）。
+- `.docx` / `.pptx` 由纯 JS OOXML 解析器（`src/backend/document/ooxml/`）直接转为结构化 Markdown（标题、格式、超链接、嵌套列表、表格/合并单元格、文本框、SmartArt/图表文字、演讲者备注、脚注/尾注），并将嵌入图片提取到导出目录 `media/`，不渲染整页缩略图；`zoom` 对 OOXML 报 `UNSUPPORTED_MEDIA_TYPE`（如需页面视觉可用 LibreOffice 转 PDF）。
+- 旧版二进制或其余 Office 格式（`.doc .ppt .xlsx .xls .odt .ods .odp`）以及 `.rtf .epub`：
+  `UNSUPPORTED_MEDIA_TYPE`，hint 提示 **先用 LibreOffice 转 PDF**（`soffice --headless --convert-to pdf <file>`）或转为 `.docx` / `.pptx`。
 - 纯文本没有页面图：`overview` 返回 0 张图 + 警告，整份文字放在第 1 页的 segment 里；
   `zoom` 对纯文本报 `UNSUPPORTED_MEDIA_TYPE`。
 - 文件类型判定魔数优先：`%PDF` / PNG / JPEG / GIF / TIFF / WebP 即使扩展名不对也按内容识别。
